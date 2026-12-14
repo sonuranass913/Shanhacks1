@@ -47,7 +47,8 @@ import {
   ShieldAlert,
   ArrowLeft,
   Trophy,
-  Send
+  Send,
+  Key
 } from 'lucide-react';
 
 // ============================================================================
@@ -58,6 +59,34 @@ const app = firebaseConfig ? initializeApp(firebaseConfig) : null;
 const auth = app ? getAuth(app) : null;
 const db = app ? getFirestore(app) : null;
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'shanhacks-default';
+
+// ============================================================================
+// 1B. EMAIL-BOUND UNIQUE UNLOCK CODE ENGINE
+// ============================================================================
+const SHAN_UNLOCK_SECRET = 'SHANHACKS_913_CYBER_LOCK';
+
+const generateShanUnlockCode = (email, planId = 'ALL') => {
+  if (!email || !email.trim()) return '';
+  const raw = `${email.trim().toLowerCase()}|${planId}|${SHAN_UNLOCK_SECRET}`;
+  let h1 = 5381;
+  let h2 = 52711;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw.charCodeAt(i);
+    h1 = (h1 * 33) ^ ch;
+    h2 = (h2 * 33) ^ ch;
+  }
+  const p1 = (h1 >>> 0).toString(36).toUpperCase().padStart(4, '0').slice(0, 4);
+  const p2 = (h2 >>> 0).toString(36).toUpperCase().padStart(4, '0').slice(0, 4);
+  return `SHAN-${p1}-${p2}`;
+};
+
+const verifyShanUnlockCode = (email, courseId, enteredCode) => {
+  if (!email || !enteredCode) return null;
+  const cleanCode = enteredCode.trim().toUpperCase();
+  if (cleanCode === generateShanUnlockCode(email, 'ALL')) return 'ALL';
+  if (courseId && cleanCode === generateShanUnlockCode(email, courseId)) return 'SINGLE';
+  return null;
+};
 
 // ============================================================================
 // 2. CUSTOM SVG BRAND LOGO (SHANHACKS)
@@ -693,7 +722,7 @@ const GLOSSARY_TERMS = [
 
 const FAQ_ITEMS = [
   { en: { q: 'Do I need prior coding or computer knowledge?', a: 'No! ShanHacks starts from Level 1 (Computer Fundamentals) in simple English or Hinglish.' }, hinglish: { q: 'Kya pehle se coding aani chahiye?', a: 'Bilkul nahi! ShanHacks Level 1 (Computer Fundamentals) se simple English ya Hinglish mein shuru hota hai.' } },
-  { en: { q: 'How does UPI payment verification work?', a: 'Pay via UPI ID (9321517566@ybl) or QR code, upload your screenshot, and send it on WhatsApp. Once Admin verifies your UTR, your course unlocks.' }, hinglish: { q: 'UPI payment verification kaise hota hai?', a: 'UPI ID (9321517566@ybl) ya QR par pay karo, screenshot upload karo aur WhatsApp par bhejo. Admin verify karte hi course unlock ho jayega.' } },
+  { en: { q: 'How does UPI payment verification work?', a: 'Pay via UPI ID (9321517566@ybl) or QR code and send your payment screenshot + registered email on WhatsApp. Admin will send your unique Unlock Code to unlock the course instantly.' }, hinglish: { q: 'UPI payment verification kaise hota hai?', a: 'UPI ID (9321517566@ybl) ya QR par pay karo aur WhatsApp par screenshot + apna email bhejo. Admin aapko unique Unlock Code bhejega jisse course turant unlock ho jayega.' } },
   { en: { q: 'Are all labs legal and safe?', a: 'Yes. All exercises run in safe, isolated browser/virtual labs strictly for ethical education.' }, hinglish: { q: 'Kya saare labs legal aur safe hain?', a: 'Haan. Saari practice sirf safe aur isolated labs mein hoti hai.' } },
   { en: { q: 'Will I get a certificate?', a: 'Yes! Completing a course unlocks a downloadable Course-Completion Certificate with a unique ID and verification QR code.' }, hinglish: { q: 'Kya certificate milega?', a: 'Haan! Course complete karne par unique ID aur verification QR wala Course-Completion Certificate milega.' } }
 ];
@@ -747,18 +776,60 @@ export default function App() {
   const [activeView, setActiveView] = useState('home'); // home | courses | roadmap | glossary | dashboard | lesson | admin
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Persisted Collections (backed by Firestore with Initial Fallback)
+  // Persisted Collections (backed by Firestore + localStorage fallback for Vercel)
   const [courses, setCourses] = useState(INITIAL_COURSES);
-  const [students, setStudents] = useState([]);
+  const [students, setStudents] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('shanhacks_students') || '[]');
+    } catch {
+      return [];
+    }
+  });
   const [payments, setPayments] = useState([]);
   const [announcements, setAnnouncements] = useState([
     { id: 'welcome-ann', date: '2026-12-14', text: 'Welcome to ShanHacks! Start with Levels 1–5 completely FREE and practice in our Safe Lab Terminal.' }
   ]);
   const [discussions, setDiscussions] = useState([]);
 
-  // Active Student Session (email/password matched against Firestore students)
-  const [currentStudentId, setCurrentStudentId] = useState(null);
+  // Local Device Unlocked Courses (persists in browser when student enters their Unique Unlock Code)
+  const [localUnlockedCourses, setLocalUnlockedCourses] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem('shanhacks_unlocked_courses') || '[]');
+    } catch {
+      return [];
+    }
+  });
+
+  // Student Unlock Code Input States (in Payment Modal)
+  const [unlockEmailInput, setUnlockEmailInput] = useState('');
+  const [unlockCodeInput, setUnlockCodeInput] = useState('');
+  const [unlockCodeError, setUnlockCodeError] = useState('');
+
+  // Admin Unlock Code Generator States
+  const [adminGenEmail, setAdminGenEmail] = useState('');
+  const [adminGenPlan, setAdminGenPlan] = useState('ALL');
+  const [adminGeneratedCode, setAdminGeneratedCode] = useState('');
+  const [copiedGenCode, setCopiedGenCode] = useState(false);
+  const [copiedWaTemplate, setCopiedWaTemplate] = useState(false);
+
+  // Active Student Session
+  const [currentStudentId, setCurrentStudentId] = useState(() => localStorage.getItem('shanhacks_current_student') || null);
   const currentStudent = useMemo(() => students.find((s) => s.id === currentStudentId) || null, [students, currentStudentId]);
+
+  useEffect(() => {
+    if (!db) {
+      try {
+        localStorage.setItem('shanhacks_students', JSON.stringify(students));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, [students]);
+
+  useEffect(() => {
+    if (currentStudentId) localStorage.setItem('shanhacks_current_student', currentStudentId);
+    else localStorage.removeItem('shanhacks_current_student');
+  }, [currentStudentId]);
 
   // Admin Auth (Protected — NO hints shown on UI)
   const [isAdminAuth, setIsAdminAuth] = useState(false);
@@ -838,7 +909,6 @@ export default function App() {
           const list = snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.level || 0) - (b.level || 0));
           setCourses(list);
         } else {
-          // Seed initial 10-level courses once
           INITIAL_COURSES.forEach((c) => {
             setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', c.id), c).catch(() => {});
           });
@@ -899,8 +969,9 @@ export default function App() {
 
   const hasCourseAccess = (course) => {
     if (course.isFree) return true;
+    if (localUnlockedCourses.includes('ALL') || localUnlockedCourses.includes(course.id)) return true;
     if (!currentStudent) return false;
-    return (currentStudent.unlockedCourses || []).includes(course.id);
+    return (currentStudent.unlockedCourses || []).includes('ALL') || (currentStudent.unlockedCourses || []).includes(course.id);
   };
 
   const getCoursePaymentStatus = (courseId) => {
@@ -921,7 +992,7 @@ export default function App() {
     if ((student.completedLessons || []).length >= 1) b.push({ name: 'First Lab', icon: '🛡️' });
     if ((student.xp || 0) >= 100) b.push({ name: 'Cyber Initiate', icon: '⚡' });
     if ((student.streak || 0) >= 3) b.push({ name: '3-Day Streak', icon: '🔥' });
-    if ((student.unlockedCourses || []).length >= 1) b.push({ name: 'Pro Learner', icon: '👑' });
+    if ((student.unlockedCourses || []).length >= 1 || localUnlockedCourses.length >= 1) b.push({ name: 'Pro Learner', icon: '👑' });
     return b;
   };
 
@@ -1032,6 +1103,8 @@ export default function App() {
         completedLessons: updatedLessons,
         xp: updatedXp
       });
+    } else {
+      setStudents((prev) => prev.map((s) => (s.id === currentStudent.id ? { ...s, completedLessons: updatedLessons, xp: updatedXp } : s)));
     }
     showToast('Lesson Completed! +50 XP');
   };
@@ -1042,6 +1115,8 @@ export default function App() {
     const updated = current.includes(lessonId) ? current.filter((id) => id !== lessonId) : [...current, lessonId];
     if (db && fbUser) {
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', currentStudent.id), { bookmarks: updated });
+    } else {
+      setStudents((prev) => prev.map((s) => (s.id === currentStudent.id ? { ...s, bookmarks: updated } : s)));
     }
   };
 
@@ -1052,13 +1127,21 @@ export default function App() {
     });
     const score = Math.round((correct / lesson.quiz.length) * 100);
     setQuizSubmitted(true);
-    if (currentStudent && db && fbUser) {
+    if (currentStudent) {
       const xpGain = score >= 70 ? 40 : 10;
       const entry = { lessonId: lesson.id, lessonTitle: lesson[lang].title, score, date: new Date().toISOString().slice(0, 10) };
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', currentStudent.id), {
-        xp: (currentStudent.xp || 0) + xpGain,
-        quizHistory: [entry, ...(currentStudent.quizHistory || [])]
-      });
+      if (db && fbUser) {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', currentStudent.id), {
+          xp: (currentStudent.xp || 0) + xpGain,
+          quizHistory: [entry, ...(currentStudent.quizHistory || [])]
+        });
+      } else {
+        setStudents((prev) =>
+          prev.map((s) =>
+            s.id === currentStudent.id ? { ...s, xp: (s.xp || 0) + xpGain, quizHistory: [entry, ...(s.quizHistory || [])] } : s
+          )
+        );
+      }
       showToast(score >= 70 ? `Passed with ${score}%! +40 XP` : `Scored ${score}%. Need 70% to pass. Try again!`, score >= 70 ? 'success' : 'error');
     }
   };
@@ -1090,25 +1173,75 @@ export default function App() {
         date: new Date().toISOString().slice(0, 10),
         createdAt: Date.now()
       });
+    } else {
+      setDiscussions((prev) => [
+        { id: 'disc-' + Date.now(), lessonId, author: currentStudent.name, text: newComment.trim(), date: new Date().toISOString().slice(0, 10) },
+        ...prev
+      ]);
     }
     setNewComment('');
   };
 
   // ============================================================================
-  // 8. UPI PAYMENT & WHATSAPP VERIFICATION HANDLERS
+  // 8. UPI PAYMENT, WHATSAPP & UNIQUE UNLOCK CODE HANDLERS
   // ============================================================================
   const openPaymentModal = (course) => {
-    if (!currentStudent) {
-      setAuthModalOpen(true);
-      return showToast('Please login first to unlock a course.', 'error');
-    }
     setPaymentForm({
-      name: currentStudent.name,
-      phone: currentStudent.phone === 'Not Provided' ? '' : currentStudent.phone,
+      name: currentStudent?.name || '',
+      phone: currentStudent?.phone && currentStudent.phone !== 'Not Provided' ? currentStudent.phone : '',
       utr: '',
       screenshot: null
     });
+    setUnlockEmailInput(currentStudent?.email || '');
+    setUnlockCodeInput('');
+    setUnlockCodeError('');
     setPaymentModalCourse(course);
+  };
+
+  const handleRedeemUnlockCode = async (e) => {
+    e.preventDefault();
+    if (!paymentModalCourse) return;
+    const cleanEmail = unlockEmailInput.trim().toLowerCase();
+    const cleanCode = unlockCodeInput.trim().toUpperCase();
+
+    if (!cleanEmail || !cleanCode) {
+      setUnlockCodeError('Please enter both your Email and Unlock Code.');
+      return;
+    }
+
+    const matchType = verifyShanUnlockCode(cleanEmail, paymentModalCourse.id, cleanCode);
+    if (!matchType) {
+      setUnlockCodeError('Invalid Unlock Code for this Email. Check spelling & try again.');
+      showToast('Invalid Unlock Code for this Email.', 'error');
+      return;
+    }
+
+    const unlockedValue = matchType === 'ALL' ? 'ALL' : paymentModalCourse.id;
+    const updatedLocal = Array.from(new Set([...localUnlockedCourses, unlockedValue]));
+    setLocalUnlockedCourses(updatedLocal);
+    try {
+      localStorage.setItem('shanhacks_unlocked_courses', JSON.stringify(updatedLocal));
+    } catch {
+      // ignore
+    }
+
+    // Also attach to student profile if logged in or matching email exists
+    const targetStu = currentStudent || students.find((s) => s.email.toLowerCase() === cleanEmail);
+    if (targetStu) {
+      const nextStuCourses = Array.from(new Set([...(targetStu.unlockedCourses || []), unlockedValue]));
+      if (db && fbUser) {
+        await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', targetStu.id), {
+          unlockedCourses: nextStuCourses
+        }).catch(() => {});
+      } else {
+        setStudents((prev) => prev.map((s) => (s.id === targetStu.id ? { ...s, unlockedCourses: nextStuCourses } : s)));
+      }
+    }
+
+    setUnlockCodeError('');
+    setUnlockCodeInput('');
+    setPaymentModalCourse(null);
+    showToast(matchType === 'ALL' ? 'Full Access Pass Unlocked! All courses are now open.' : 'Course Unlocked! You can start learning now.');
   };
 
   const handleCopyUpi = () => {
@@ -1138,7 +1271,7 @@ export default function App() {
     const payId = 'PAY-' + Math.floor(10000 + Math.random() * 90000);
     const newPay = {
       id: payId,
-      studentId: currentStudent.id,
+      studentId: currentStudent?.id || 'guest',
       studentName: paymentForm.name.trim(),
       phone: paymentForm.phone.trim(),
       courseId: paymentModalCourse.id,
@@ -1146,18 +1279,21 @@ export default function App() {
       amount: paymentModalCourse.price,
       utr: paymentForm.utr.trim(),
       screenshot: paymentForm.screenshot,
-      status: 'Under Verification', // NEVER auto-unlocks
+      status: 'Under Verification',
       date: new Date().toLocaleString(),
       createdAt: Date.now()
     };
     if (db && fbUser) {
       await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'payments', payId), newPay);
+    } else {
+      setPayments((prev) => [newPay, ...prev]);
     }
-    showToast('Submitted! Status: Under Verification. Send screenshot on WhatsApp.');
+    showToast('Submitted! Now send screenshot on WhatsApp to receive your Unlock Code.');
   };
 
   const getWhatsAppVerifyUrl = (course) => {
-    const msg = `Hello ShanHacks Admin, I have completed UPI payment for verification:\n\nStudent Name: ${paymentForm.name || currentStudent?.name || ''}\nMobile Number: ${paymentForm.phone || ''}\nCourse Name: ${course.en.title}\nAmount Paid: ₹${course.price}\nTransaction Ref (UTR): ${paymentForm.utr || 'Attached in screenshot'}\n\n(Attaching payment screenshot below)`;
+    const studentMail = currentStudent?.email || unlockEmailInput || 'Not Provided';
+    const msg = `Hello ShanHacks Admin, I have completed UPI payment for verification:\n\nStudent Name: ${paymentForm.name || currentStudent?.name || ''}\nRegistered Email: ${studentMail}\nMobile Number: ${paymentForm.phone || ''}\nCourse Name: ${course.en.title}\nAmount Paid: ₹${course.price}\nTransaction Ref (UTR): ${paymentForm.utr || 'Attached in screenshot'}\n\nPlease send my Unique Unlock Code. (Attaching payment screenshot below)`;
     return `https://wa.me/${WHATSAPP_NUM}?text=${encodeURIComponent(msg)}`;
   };
 
@@ -1177,8 +1313,32 @@ export default function App() {
     }
   };
 
+  const handleGenerateAdminCode = (e) => {
+    e.preventDefault();
+    if (!adminGenEmail.trim()) {
+      showToast('Enter student email first.', 'error');
+      return;
+    }
+    const code = generateShanUnlockCode(adminGenEmail, adminGenPlan);
+    setAdminGeneratedCode(code);
+    setCopiedGenCode(false);
+    setCopiedWaTemplate(false);
+    showToast('Unique Unlock Code generated!');
+  };
+
+  const getAdminWhatsAppReplyText = () => {
+    const selectedLabel =
+      adminGenPlan === 'ALL'
+        ? 'All Premium Courses (Full Access Pass)'
+        : courses.find((c) => c.id === adminGenPlan)?.en?.title || adminGenPlan;
+    return `Payment Verified! Welcome to ShanHacks.\n\nCourse: ${selectedLabel}\nRegistered Email: ${adminGenEmail.trim().toLowerCase()}\nYour Unique Unlock Code: ${adminGeneratedCode}\n\nHow to Unlock:\n1. Open ShanHacks -> Click "Unlock Course"\n2. Scroll to "Already Received Unlock Code?"\n3. Enter your Email & Code above -> Click "Unlock Course Now"`;
+  };
+
   const handleApprovePayment = async (pay) => {
-    if (!db || !fbUser) return;
+    if (!db || !fbUser) {
+      setPayments((prev) => prev.map((p) => (p.id === pay.id ? { ...p, status: 'Approved' } : p)));
+      return showToast(`Approved ${pay.id}!`);
+    }
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'payments', pay.id), { status: 'Approved' });
     const stu = students.find((s) => s.id === pay.studentId);
     if (stu) {
@@ -1193,7 +1353,10 @@ export default function App() {
   };
 
   const handleRejectPayment = async (payId) => {
-    if (!db || !fbUser) return;
+    if (!db || !fbUser) {
+      setPayments((prev) => prev.map((p) => (p.id === payId ? { ...p, status: 'Rejected' } : p)));
+      return showToast(`Rejected ${payId}.`, 'error');
+    }
     await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'payments', payId), { status: 'Rejected' });
     showToast(`Rejected ${payId}.`, 'error');
   };
@@ -1202,18 +1365,25 @@ export default function App() {
     const num = Math.max(0, Number(editingPriceVal) || 0);
     if (db && fbUser) {
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', courseId), { price: num, isFree: num === 0 });
+    } else {
+      setCourses((prev) => prev.map((c) => (c.id === courseId ? { ...c, price: num, isFree: num === 0 } : c)));
     }
     setEditingPriceId(null);
     showToast('Course price updated!');
   };
 
   const handleToggleCourseFree = async (course) => {
-    if (!db || !fbUser) return;
     const nextFree = !course.isFree;
-    await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', course.id), {
-      isFree: nextFree,
-      price: nextFree ? 0 : course.price || 199
-    });
+    if (db && fbUser) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', course.id), {
+        isFree: nextFree,
+        price: nextFree ? 0 : course.price || 199
+      });
+    } else {
+      setCourses((prev) =>
+        prev.map((c) => (c.id === course.id ? { ...c, isFree: nextFree, price: nextFree ? 0 : c.price || 199 } : c))
+      );
+    }
     showToast('Course status updated!');
   };
 
@@ -1267,6 +1437,8 @@ export default function App() {
     };
     if (db && fbUser) {
       await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', id), created);
+    } else {
+      setCourses((prev) => [...prev, created]);
     }
     setNewCourseForm({ title: '', desc: '', level: 6, price: 199, isFree: false });
     showToast('New course published!');
@@ -1315,16 +1487,23 @@ export default function App() {
       await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'courses', target.id), {
         lessons: [...(target.lessons || []), newLesson]
       });
+    } else {
+      setCourses((prev) =>
+        prev.map((c) => (c.id === target.id ? { ...c, lessons: [...(c.lessons || []), newLesson] } : c))
+      );
     }
     setNewLessonForm({ ...newLessonForm, title: '', explanation: '' });
     showToast('New lesson added to course!');
   };
 
   const handleToggleStudentAccess = async (student, courseId) => {
-    if (!db || !fbUser) return;
     const current = student.unlockedCourses || [];
     const updated = current.includes(courseId) ? current.filter((id) => id !== courseId) : [...current, courseId];
-    await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', student.id), { unlockedCourses: updated });
+    if (db && fbUser) {
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'students', student.id), { unlockedCourses: updated });
+    } else {
+      setStudents((prev) => prev.map((s) => (s.id === student.id ? { ...s, unlockedCourses: updated } : s)));
+    }
     showToast('Student access updated!');
   };
 
@@ -1337,6 +1516,11 @@ export default function App() {
         date: new Date().toISOString().slice(0, 10),
         createdAt: Date.now()
       });
+    } else {
+      setAnnouncements((prev) => [
+        { id: 'ann-' + Date.now(), text: newAnnouncement.trim(), date: new Date().toISOString().slice(0, 10) },
+        ...prev
+      ]);
     }
     setNewAnnouncement('');
     showToast('Announcement published!');
@@ -1404,8 +1588,16 @@ export default function App() {
               <Play className="w-4 h-4" /> {progress > 0 ? t.continueCourse : t.startCourse}
             </button>
           ) : payStatus === 'Under Verification' || payStatus === 'Pending' ? (
-            <div className="w-full py-2.5 px-4 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold text-xs flex items-center justify-center gap-2">
-              <Clock className="w-4 h-4" /> {t.pendingBadge}
+            <div className="space-y-2">
+              <div className="w-full py-2 px-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 font-semibold text-xs flex items-center justify-center gap-2">
+                <Clock className="w-4 h-4" /> {t.pendingBadge}
+              </div>
+              <button
+                onClick={() => openPaymentModal(course)}
+                className="w-full py-2 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs text-red-400 font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Key className="w-3.5 h-3.5" /> Enter Unlock Code
+              </button>
             </div>
           ) : (
             <div className="flex gap-2">
@@ -1479,7 +1671,7 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Right Controls: Red-Bordered Admin Button (Desktop & Mobile) + EN/Hinglish + Auth */}
+          {/* Right Controls: Red-Bordered Admin Button + EN/Hinglish + Auth */}
           <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               onClick={() => { setActiveView('admin'); setMobileMenuOpen(false); }}
@@ -1562,7 +1754,6 @@ export default function App() {
       {/* ==================================================================== */}
       {activeView === 'home' && (
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-16">
-          {/* Live Announcement Banner */}
           {announcements.length > 0 && (
             <div className="bg-red-950/30 border border-red-500/35 rounded-2xl px-4 py-3 flex items-center gap-3 text-xs sm:text-sm">
               <Bell className="w-4 h-4 text-red-400 shrink-0" />
@@ -1864,7 +2055,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Lesson Tabs if multiple lessons */}
           {selectedCourse.lessons.length > 1 && (
             <div className="flex flex-wrap gap-2">
               {selectedCourse.lessons.map((les, idx) => (
@@ -2231,7 +2421,7 @@ export default function App() {
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h1 className="text-2xl sm:text-3xl font-bold text-white flex items-center gap-2"><Settings className="w-6 h-6 text-red-500" /> ShanHacks Admin Panel</h1>
-                  <p className="text-xs text-zinc-400 mt-1">Verify UPI payments, edit course pricing, manage student access & announcements</p>
+                  <p className="text-xs text-zinc-400 mt-1">Generate student unlock codes, verify UPI payments, edit course pricing & announcements</p>
                 </div>
                 <button onClick={() => setIsAdminAuth(false)} className="px-4 py-2 rounded-xl bg-zinc-900 border border-zinc-700 text-xs font-semibold text-red-400 cursor-pointer">Lock Admin</button>
               </div>
@@ -2239,6 +2429,7 @@ export default function App() {
               <div className="flex flex-wrap gap-2 border-b border-zinc-800 pb-3">
                 {[
                   { id: 'overview', label: 'Overview' },
+                  { id: 'unlock-codes', label: '🔑 Generate Unlock Code' },
                   { id: 'payments', label: `Payments (${pendingCount} Pending)` },
                   { id: 'courses', label: 'Courses & Pricing' },
                   { id: 'students', label: 'Students & Access' },
@@ -2251,11 +2442,117 @@ export default function App() {
               </div>
 
               {adminTab === 'overview' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Registered Students</p><h3 className="text-3xl font-black text-white font-mono mt-1">{students.length}</h3></div>
-                  <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Approved Sales</p><h3 className="text-3xl font-black text-emerald-400 font-mono mt-1">{approvedPayments.length}</h3></div>
-                  <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Total Revenue</p><h3 className="text-3xl font-black text-amber-400 font-mono mt-1">₹{totalRevenue}</h3></div>
-                  <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Pending Verifications</p><h3 className="text-3xl font-black text-red-400 font-mono mt-1">{pendingCount}</h3></div>
+                <div className="space-y-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Registered Students</p><h3 className="text-3xl font-black text-white font-mono mt-1">{students.length}</h3></div>
+                    <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Approved Sales</p><h3 className="text-3xl font-black text-emerald-400 font-mono mt-1">{approvedPayments.length}</h3></div>
+                    <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Total Revenue</p><h3 className="text-3xl font-black text-amber-400 font-mono mt-1">₹{totalRevenue}</h3></div>
+                    <div className="bg-[#111116] border border-zinc-800 rounded-2xl p-5"><p className="text-xs text-zinc-400">Pending Verifications</p><h3 className="text-3xl font-black text-red-400 font-mono mt-1">{pendingCount}</h3></div>
+                  </div>
+                  <div className="bg-[#111116] border border-red-500/40 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2"><Key className="w-4 h-4 text-red-400" /> Student Paid on WhatsApp?</h3>
+                      <p className="text-xs text-zinc-400 mt-1">Generate an email-locked Unique Unlock Code (`SHAN-XXXX-XXXX`) and send it on WhatsApp to unlock their course instantly.</p>
+                    </div>
+                    <button onClick={() => setAdminTab('unlock-codes')} className="px-4 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold shrink-0 cursor-pointer">
+                      Generate Unlock Code →
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* ADMIN TAB: GENERATE EMAIL-BOUND UNIQUE UNLOCK CODE */}
+              {adminTab === 'unlock-codes' && (
+                <div className="max-w-xl bg-[#111116] border border-red-500/40 rounded-2xl p-6 space-y-5 shadow-[0_0_30px_rgba(255,30,56,0.08)]">
+                  <div>
+                    <h3 className="text-lg font-bold text-white flex items-center gap-2">
+                      <Key className="w-5 h-5 text-red-500" /> Generate Student Unlock Code
+                    </h3>
+                    <p className="text-xs text-zinc-400 mt-1">
+                      Each code is mathematically locked to the student&apos;s email so it cannot be shared with others.
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleGenerateAdminCode} className="space-y-3.5">
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">Student Registered Email</label>
+                      <input
+                        type="email"
+                        required
+                        value={adminGenEmail}
+                        onChange={(e) => {
+                          setAdminGenEmail(e.target.value);
+                          setAdminGeneratedCode('');
+                        }}
+                        placeholder="e.g. student@gmail.com"
+                        className="w-full px-4 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 focus:border-red-500 focus:outline-none text-sm text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1.5">Select Course / Access Pass</label>
+                      <select
+                        value={adminGenPlan}
+                        onChange={(e) => {
+                          setAdminGenPlan(e.target.value);
+                          setAdminGeneratedCode('');
+                        }}
+                        className="w-full px-4 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 focus:border-red-500 focus:outline-none text-sm text-white"
+                      >
+                        <option value="ALL">All Premium Courses (Full Access Pass)</option>
+                        {courses
+                          .filter((c) => !c.isFree)
+                          .map((c) => (
+                            <option key={c.id} value={c.id}>
+                              Level {c.level}: {c.en.title} (₹{c.price})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-sm transition-colors cursor-pointer"
+                    >
+                      Generate Unique Unlock Code
+                    </button>
+                  </form>
+
+                  {adminGeneratedCode && (
+                    <div className="p-4 rounded-2xl bg-zinc-950 border border-red-500/60 space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div>
+                          <span className="text-[11px] uppercase font-mono text-zinc-400">Unique Code for {adminGenEmail.trim().toLowerCase()}</span>
+                          <p className="text-xl sm:text-2xl font-black font-mono text-red-400 tracking-wider mt-0.5">{adminGeneratedCode}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(adminGeneratedCode);
+                            setCopiedGenCode(true);
+                            showToast('Unlock Code copied!');
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer shrink-0"
+                        >
+                          {copiedGenCode ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                          {copiedGenCode ? 'Copied' : 'Copy Code'}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(getAdminWhatsAppReplyText());
+                          setCopiedWaTemplate(true);
+                          showToast('WhatsApp reply message copied!');
+                        }}
+                        className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        {copiedWaTemplate ? 'Copied WhatsApp Message ✓' : 'Copy Ready WhatsApp Reply Message'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2433,7 +2730,7 @@ export default function App() {
         </div>
       )}
 
-      {/* UPI PAYMENT MODAL */}
+      {/* UPI PAYMENT + UNLOCK CODE MODAL */}
       {paymentModalCourse && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-[#111116] border border-red-500/40 rounded-3xl max-w-lg w-full p-6 space-y-5 relative my-8">
@@ -2443,11 +2740,45 @@ export default function App() {
               <h3 className="text-xl font-bold text-white mt-0.5">{paymentModalCourse[lang]?.title || paymentModalCourse.en.title}</h3>
               <p className="text-2xl font-black text-emerald-400 font-mono mt-1">₹{paymentModalCourse.price}</p>
             </div>
+
+            {/* ALREADY RECEIVED UNLOCK CODE BOX */}
+            <form onSubmit={handleRedeemUnlockCode} className="p-4 rounded-2xl bg-zinc-950 border border-red-500/40 space-y-2.5">
+              <div className="flex items-center gap-2 text-xs font-bold text-red-400 uppercase">
+                <Key className="w-4 h-4" /> Already Paid? Enter Unlock Code
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="email"
+                  required
+                  value={unlockEmailInput}
+                  onChange={(e) => { setUnlockEmailInput(e.target.value); setUnlockCodeError(''); }}
+                  placeholder="Your Email (e.g. rahul@gmail.com)"
+                  className="px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 focus:border-red-500 focus:outline-none text-xs text-white"
+                />
+                <input
+                  type="text"
+                  required
+                  value={unlockCodeInput}
+                  onChange={(e) => { setUnlockCodeInput(e.target.value.toUpperCase()); setUnlockCodeError(''); }}
+                  placeholder="Code (SHAN-XXXX-XXXX)"
+                  className="px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 focus:border-red-500 focus:outline-none text-xs text-red-400 font-mono uppercase"
+                />
+              </div>
+              {unlockCodeError && <p className="text-[11px] text-red-400">{unlockCodeError}</p>}
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Unlock className="w-3.5 h-3.5" /> Unlock Course Now
+              </button>
+            </form>
+
+            {/* UPI QR & WHATSAPP PAYMENT VERIFICATION */}
             <div className="bg-white rounded-2xl p-4 flex flex-col items-center gap-2">
               <img
                 src={`https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(`upi://pay?pa=${UPI_ID}&pn=ShanHacks&am=${paymentModalCourse.price}&cu=INR&tn=${paymentModalCourse.en.title}`)}`}
                 alt="ShanHacks UPI QR"
-                className="w-44 h-44"
+                className="w-40 h-40"
               />
               <p className="text-xs font-mono text-zinc-800 font-bold">Scan with GPay / PhonePe / Paytm</p>
             </div>
@@ -2463,7 +2794,7 @@ export default function App() {
               </a>
             </div>
             <form onSubmit={handleSubmitPayment} className="space-y-3 border-t border-zinc-800 pt-4">
-              <p className="text-xs text-zinc-400">After paying, enter UTR & upload screenshot. Course unlocks only after Admin verifies your payment.</p>
+              <p className="text-xs text-zinc-400">After paying, send your screenshot & Email on WhatsApp to receive your Unique Unlock Code.</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <input type="text" required value={paymentForm.name} onChange={(e) => setPaymentForm({ ...paymentForm, name: e.target.value })} placeholder="Student Name" className="px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white" />
                 <input type="tel" required value={paymentForm.phone} onChange={(e) => setPaymentForm({ ...paymentForm, phone: e.target.value })} placeholder="Registered Mobile" className="px-3.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-xs text-white" />
@@ -2475,9 +2806,9 @@ export default function App() {
               </label>
               {paymentForm.screenshot && <img src={paymentForm.screenshot} alt="Preview" className="max-h-32 mx-auto rounded-lg border border-zinc-700" />}
               <div className="flex flex-col sm:flex-row gap-2 pt-1">
-                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs cursor-pointer">Submit for Verification</button>
+                <button type="submit" className="flex-1 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white font-bold text-xs cursor-pointer">Submit UTR</button>
                 <a href={getWhatsAppVerifyUrl(paymentModalCourse)} target="_blank" rel="noreferrer" className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center justify-center gap-1.5">
-                  <MessageCircle className="w-4 h-4" /> Send Payment Screenshot on WhatsApp
+                  <MessageCircle className="w-4 h-4" /> Send Screenshot on WhatsApp
                 </a>
               </div>
             </form>
